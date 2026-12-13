@@ -1,4 +1,3 @@
-// ... existing code ...
 import express from "express";
 import cors from "cors";
 import { execFile, spawn } from "child_process";
@@ -30,6 +29,16 @@ async function checkYtDlpAvailable() {
     return { ok: true, version: String(stdout || "").trim() };
   } catch (e) {
     return { ok: false, version: null };
+  }
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -69,9 +78,78 @@ async function searchWithYtDlp(queryStr, limit = 15) {
   }
 }
 
-// Вспомогательная функция запроса с таймаутом
-// ... existing code ...
-// Поиск треков: GET /api/search?q=...&mode=...
+async function searchAudius(queryStr) {
+  for (const host of AUDIUS_HOSTS) {
+    try {
+      const res = await fetchWithTimeout(
+        `${host}/v1/tracks/search?query=${encodeURIComponent(queryStr)}&limit=20&app_name=verriiy`,
+        {},
+        5000
+      );
+      if (!res.ok) continue;
+      const json = await res.json();
+      const list = Array.isArray(json.data) ? json.data : [];
+      const tracks = list
+        .filter((it) => it && it.id && it.is_streamable !== false && Number(it.duration || 0) >= 30)
+        .map((it) => ({
+          id: "aud_" + it.id,
+          title: it.title || "Без названия",
+          artist: it.user?.name || "Исполнитель",
+          duration: Math.round(Number(it.duration)),
+          artwork: it.artwork ? (it.artwork["480x480"] || it.artwork["150x150"] || "") : "",
+          streamUrl: `/api/stream?id=aud_${encodeURIComponent(it.id)}`
+        }));
+      if (tracks.length > 0) return tracks;
+    } catch (e) {}
+  }
+  return [];
+}
+
+async function searchArchive(queryStr) {
+  try {
+    const q = encodeURIComponent(`(${queryStr}) AND mediatype:audio AND format:(MP3 OR OGG OR M4A)`);
+    const url = `https://archive.org/advancedsearch.php?q=${q}&fl[]=identifier,title,creator&rows=12&page=1&output=json`;
+    const res = await fetchWithTimeout(url, {}, 5000);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const docs = json?.response?.docs || [];
+    const results = [];
+
+    for (const doc of docs.slice(0, 6)) {
+      if (!doc.identifier) continue;
+      try {
+        const metaRes = await fetchWithTimeout(
+          `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
+          {},
+          4000
+        );
+        if (!metaRes.ok) continue;
+        const meta = await metaRes.json();
+        const files = Array.isArray(meta.files) ? meta.files : [];
+        const audioFile = files.find((f) =>
+          f && f.name && /\.(mp3|m4a|ogg)$/i.test(f.name) && Number(f.length || 0) > 200000
+        );
+        if (!audioFile) continue;
+
+        const durSec = Math.round(parseFloat(audioFile.length || 180)) || 180;
+        const compositeId = encodeURIComponent(`${doc.identifier}::${audioFile.name}`);
+        results.push({
+          id: "arc_" + compositeId,
+          title: audioFile.title || doc.title || audioFile.name.replace(/\.[^/.]+$/, ""),
+          artist: Array.isArray(doc.creator) ? doc.creator[0] : (doc.creator || "Исполнитель"),
+          duration: durSec,
+          artwork: `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`,
+          streamUrl: `/api/stream?id=arc_${compositeId}`
+        });
+      } catch (e) {}
+    }
+
+    return results;
+  } catch (e) {
+    return [];
+  }
+}
+
 app.get("/api/search", async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
@@ -112,7 +190,6 @@ app.get("/api/health", async (req, res) => {
   });
 });
 
-// Стриминг аудиопотока: GET /api/stream?id=...
 app.get("/api/stream", async (req, res) => {
   try {
     const rawId = String(req.query.id || "").trim();
@@ -208,4 +285,18 @@ app.get("/api/stream", async (req, res) => {
     }
     res.end();
   } catch (err) {
-// ... existing code ...
+    if (!res.headersSent) {
+      res.status(500).send("Stream error");
+    } else {
+      res.end();
+    }
+  }
+});
+
+app.get("/", (req, res) => {
+  res.json({ status: "ok", service: "verriiy-audio-server" });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
+});
