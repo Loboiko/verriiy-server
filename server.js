@@ -1,12 +1,18 @@
 import express from "express";
 import cors from "cors";
-import { execFile, spawn } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import fs from "fs";
+import path from "path";
 
 const execFileAsync = promisify(execFile);
 const app = express();
 const PORT = process.env.PORT || 3000;
+const CACHE_DIR = "/tmp/verriiy_cache";
+
+if (!fs.existsSync(CACHE_DIR)) {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+}
 
 app.use(cors());
 app.use(express.json());
@@ -20,10 +26,10 @@ const AUDIUS_HOSTS = [
 const YTDLP_COMMON_ARGS = [
   "--no-warnings",
   "--no-playlist",
-  "--geo-bypass",
-  "--extractor-args",
-  "youtube:player_client=android,web"
+  "--no-check-certificates"
 ];
+
+const inFlightDownloads = new Map();
 
 function getYtDlpBin() {
   if (fs.existsSync("./yt-dlp")) return "./yt-dlp";
@@ -48,6 +54,76 @@ async function fetchWithTimeout(url, options = {}, ms = 8000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function cleanupOldCache() {
+  try {
+    const files = fs.readdirSync(CACHE_DIR);
+    if (files.length <= 80) return;
+    const stats = files
+      .map((f) => {
+        const full = path.join(CACHE_DIR, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => a.mtime - b.mtime);
+
+    for (const item of stats.slice(0, stats.length - 60)) {
+      try { fs.unlinkSync(item.full); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+async function ensureYouTubeCachedFile(videoId) {
+  const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const existingFile = fs
+    .readdirSync(CACHE_DIR)
+    .find((f) => f.startsWith(`${safeId}.`) && !f.endsWith(".part") && !f.endsWith(".ytdl"));
+
+  if (existingFile) {
+    const fullPath = path.join(CACHE_DIR, existingFile);
+    if (fs.statSync(fullPath).size > 10240) {
+      return fullPath;
+    }
+  }
+
+  if (inFlightDownloads.has(safeId)) {
+    return await inFlightDownloads.get(safeId);
+  }
+
+  const downloadPromise = (async () => {
+    const bin = getYtDlpBin();
+    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+    const outTemplate = path.join(CACHE_DIR, `${safeId}.%(ext)s`);
+
+    await execFileAsync(
+      bin,
+      [
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio/best",
+        "-o",
+        outTemplate,
+        ...YTDLP_COMMON_ARGS,
+        watchUrl
+      ],
+      { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }
+    );
+
+    const downloaded = fs
+      .readdirSync(CACHE_DIR)
+      .find((f) => f.startsWith(`${safeId}.`) && !f.endsWith(".part") && !f.endsWith(".ytdl"));
+
+    if (!downloaded) {
+      throw new Error("Downloaded file not found");
+    }
+
+    cleanupOldCache();
+    return path.join(CACHE_DIR, downloaded);
+  })().finally(() => {
+    inFlightDownloads.delete(safeId);
+  });
+
+  inFlightDownloads.set(safeId, downloadPromise);
+  return await downloadPromise;
 }
 
 async function searchWithYtDlp(queryStr, limit = 15) {
@@ -200,7 +276,7 @@ app.get("/api/health", async (req, res) => {
 
 async function pipeUpstreamAudio(upstreamUrl, req, res) {
   const headers = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
   };
   if (req.headers.range) {
     headers.Range = req.headers.range;
@@ -252,63 +328,19 @@ app.get("/api/stream", async (req, res) => {
 
     if (rawId.startsWith("yt_")) {
       const videoId = decodeURIComponent(rawId.slice(3));
-      const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-      const bin = getYtDlpBin();
-
-      res.setHeader("Content-Type", "audio/mpeg");
-      res.setHeader("Cache-Control", "no-store");
-
-      const ytdlpProc = spawn(bin, [
-        "-f",
-        "bestaudio/best",
-        "-o",
-        "-",
-        "--quiet",
-        ...YTDLP_COMMON_ARGS,
-        watchUrl
-      ]);
-
-      const ffmpegProc = spawn("ffmpeg", [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-acodec",
-        "libmp3lame",
-        "-ab",
-        "192k",
-        "-f",
-        "mp3",
-        "pipe:1"
-      ]);
-
-      ytdlpProc.stdout.pipe(ffmpegProc.stdin);
-      ffmpegProc.stdout.pipe(res);
-
-      ytdlpProc.stderr.on("data", () => {});
-      ffmpegProc.stderr.on("data", () => {});
-
-      const cleanup = () => {
-        try { ytdlpProc.kill("SIGKILL"); } catch (e) {}
-        try { ffmpegProc.kill("SIGKILL"); } catch (e) {}
+      const filePath = await ensureYouTubeCachedFile(videoId);
+      const ext = path.extname(filePath).toLowerCase();
+      const mimeMap = {
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".webm": "audio/webm",
+        ".opus": "audio/ogg",
+        ".ogg": "audio/ogg",
+        ".mp3": "audio/mpeg"
       };
-
-      ytdlpProc.on("error", () => {
-        cleanup();
-        if (!res.headersSent) res.status(502).send("yt-dlp error");
-        else { try { res.end(); } catch (e) {} }
-      });
-
-      ffmpegProc.on("error", () => {
-        cleanup();
-        if (!res.headersSent) res.status(502).send("ffmpeg error");
-        else { try { res.end(); } catch (e) {} }
-      });
-
-      req.on("close", cleanup);
-      return;
+      res.setHeader("Content-Type", mimeMap[ext] || "audio/mp4");
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      return res.sendFile(filePath);
     }
 
     if (rawId.startsWith("aud_")) {
@@ -339,6 +371,7 @@ app.get("/api/stream", async (req, res) => {
 
     return res.status(400).send("Unsupported track id");
   } catch (err) {
+    console.error("Stream error:", err?.message || err);
     if (!res.headersSent) {
       res.status(500).send("Stream error");
     } else {
