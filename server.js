@@ -25,9 +25,6 @@ const YTDLP_COMMON_ARGS = [
   "youtube:player_client=android,web"
 ];
 
-// Кэш прямых ссылок на 15 минут, чтобы повторный запуск и перемотка срабатывали мгновенно
-const directUrlCache = new Map();
-
 function getYtDlpBin() {
   if (fs.existsSync("./yt-dlp")) return "./yt-dlp";
   return "yt-dlp";
@@ -51,40 +48,6 @@ async function fetchWithTimeout(url, options = {}, ms = 8000) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function resolveYouTubeAudioUrl(videoId) {
-  const cached = directUrlCache.get(videoId);
-  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
-    return cached.url;
-  }
-
-  const bin = getYtDlpBin();
-  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-
-  try {
-    const { stdout } = await execFileAsync(
-      bin,
-      [
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "-g",
-        ...YTDLP_COMMON_ARGS,
-        watchUrl
-      ],
-      { timeout: 12000 }
-    );
-    const directUrl = String(stdout || "")
-      .split("\n")
-      .map((l) => l.trim())
-      .find((l) => l.startsWith("http"));
-
-    if (directUrl) {
-      directUrlCache.set(videoId, { url: directUrl, ts: Date.now() });
-      return directUrl;
-    }
-  } catch (e) {}
-  return null;
 }
 
 async function searchWithYtDlp(queryStr, limit = 15) {
@@ -289,16 +252,6 @@ app.get("/api/stream", async (req, res) => {
 
     if (rawId.startsWith("yt_")) {
       const videoId = decodeURIComponent(rawId.slice(3));
-
-      // 1. Быстрый способ: получаем прямую ссылку и проксируем с поддержкой Range (перемотки)
-      const directUrl = await resolveYouTubeAudioUrl(videoId);
-      if (directUrl) {
-        const ok = await pipeUpstreamAudio(directUrl, req, res);
-        if (ok) return;
-        directUrlCache.delete(videoId);
-      }
-
-      // 2. Резервный способ: стримим через yt-dlp + ffmpeg в MP3
       const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
       const bin = getYtDlpBin();
 
@@ -307,7 +260,7 @@ app.get("/api/stream", async (req, res) => {
 
       const ytdlpProc = spawn(bin, [
         "-f",
-        "bestaudio[ext=m4a]/bestaudio/best",
+        "bestaudio/best",
         "-o",
         "-",
         "--quiet",
