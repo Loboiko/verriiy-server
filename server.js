@@ -390,20 +390,20 @@ app.get("/api/search", async (req, res) => {
 
     const seen = new Set();
     const merged = [];
-    for (const item of [...hmList, ...scList, ...ytList, ...audMain, ...arcMain]) {
+    for (const item of [...ytList, ...scList, ...hmList, ...audMain, ...arcMain]) {
       if (!item || !item.id || seen.has(item.id)) continue;
       seen.add(item.id);
       merged.push(item);
     }
 
-    // Фоновый прогрев первого YouTube-трека из выдачи, если русских MP3 не нашлось
-    if (hmList.length === 0) {
-      const firstYt = merged.find((t) => t.id && t.id.startsWith("yt_"));
-      if (firstYt) {
-        const vid = decodeURIComponent(firstYt.id.slice(3));
+    // Фоновый прогрев первых 2 YouTube-треков из выдачи, чтобы старт был мгновенным
+    merged
+      .filter((t) => t.id && t.id.startsWith("yt_"))
+      .slice(0, 2)
+      .forEach((ytItem) => {
+        const vid = decodeURIComponent(ytItem.id.slice(3));
         ensureYouTubeCachedFile(vid).catch(() => {});
-      }
-    }
+      });
 
     res.json({ tracks: merged.slice(0, 35) });
   } catch (err) {
@@ -419,10 +419,10 @@ app.get("/api/health", async (req, res) => {
     ytdlp
   });
 });
-
-async function pipeUpstreamAudio(upstreamUrl, req, res) {
+async function pipeUpstreamAudio(upstreamUrl, req, res, extraHeaders = {}) {
   const headers = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    ...extraHeaders
   };
   if (req.headers.range) {
     headers.Range = req.headers.range;
@@ -475,7 +475,9 @@ app.get("/api/stream", async (req, res) => {
       if (!mp3Url.startsWith("http")) {
         return res.status(400).send("Invalid mp3 url");
       }
-      const ok = await pipeUpstreamAudio(mp3Url, req, res);
+      const ok = await pipeUpstreamAudio(mp3Url, req, res, {
+        Referer: "https://rus.hitmotop.com/"
+      });
       if (ok) return;
       return res.status(502).send("MP3 stream unavailable");
     }
@@ -516,7 +518,10 @@ app.get("/api/stream", async (req, res) => {
             if (streamMetaRes.ok) {
               const streamMeta = await streamMetaRes.json();
               if (streamMeta?.url) {
-                const ok = await pipeUpstreamAudio(streamMeta.url, req, res);
+                const ok = await pipeUpstreamAudio(streamMeta.url, req, res, {
+                  Origin: "https://soundcloud.com",
+                  Referer: "https://soundcloud.com/"
+                });
                 if (ok) return;
               }
             }
