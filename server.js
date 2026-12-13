@@ -29,6 +29,97 @@ const YTDLP_COMMON_ARGS = [
   "--no-check-certificates"
 ];
 
+let cachedScClientId = null;
+let cachedScClientIdTs = 0;
+
+async function getSoundCloudClientId(forceRefresh = false) {
+  if (!forceRefresh && cachedScClientId && Date.now() - cachedScClientIdTs < 3600 * 1000 * 6) {
+    return cachedScClientId;
+  }
+  try {
+    const homeRes = await fetchWithTimeout(
+      "https://soundcloud.com",
+      {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
+      },
+      5000
+    );
+    if (!homeRes.ok) return cachedScClientId;
+    const html = await homeRes.text();
+    const scriptUrls = html.match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g) || [];
+    for (const sUrl of scriptUrls.slice(-10).reverse()) {
+      try {
+        const jsRes = await fetchWithTimeout(sUrl, {}, 4000);
+        if (!jsRes.ok) continue;
+        const jsText = await jsRes.text();
+        const match = jsText.match(/(?:client_id|clientId)\s*[:=]\s*["']([a-zA-Z0-9]{20,40})["']/);
+        if (match && match[1]) {
+          cachedScClientId = match[1];
+          cachedScClientIdTs = Date.now();
+          return cachedScClientId;
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return cachedScClientId;
+}
+
+async function searchSoundCloud(queryStr, limit = 15) {
+  let clientId = await getSoundCloudClientId(false);
+  if (!clientId) return [];
+
+  const runQuery = async (cid) => {
+    const apiUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(queryStr)}&client_id=${encodeURIComponent(cid)}&limit=${limit}&offset=0`;
+    return await fetchWithTimeout(
+      apiUrl,
+      {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+          Accept: "application/json"
+        }
+      },
+      4000
+    );
+  };
+
+  try {
+    let res = await runQuery(clientId);
+    if (res.status === 401 || res.status === 403) {
+      clientId = await getSoundCloudClientId(true);
+      if (!clientId) return [];
+      res = await runQuery(clientId);
+    }
+    if (!res.ok) return [];
+    const data = await res.json();
+    const collection = Array.isArray(data.collection) ? data.collection : [];
+
+    return collection
+      .filter((t) => {
+        if (!t || !t.id || !t.title) return false;
+        const durSec = Math.round(Number(t.duration || 0) / 1000);
+        const transcodings = t?.media?.transcodings || [];
+        const hasProg = transcodings.some((tr) => tr?.format?.protocol === "progressive");
+        return durSec >= 30 && t.policy !== "SNIP" && t.policy !== "BLOCK" && hasProg;
+      })
+      .map((t) => {
+        const durSec = Math.round(Number(t.duration || 0) / 1000);
+        const art = (t.artwork_url || t.user?.avatar_url || "").replace("-large", "-t500x500");
+        return {
+          id: "sc_" + t.id,
+          title: t.title,
+          artist: t.publisher_metadata?.artist || t.user?.username || "Исполнитель",
+          duration: durSec,
+          artwork: art,
+          streamUrl: `/api/stream?id=sc_${encodeURIComponent(t.id)}`
+        };
+      });
+  } catch (e) {
+    return [];
+  }
+}
+
 const inFlightDownloads = new Map();
 
 function getYtDlpBin() {
@@ -99,13 +190,15 @@ async function ensureYouTubeCachedFile(videoId) {
       bin,
       [
         "-f",
-        "bestaudio[ext=m4a]/bestaudio/best",
+        "bestaudio[ext=m4a][abr<=128]/bestaudio[ext=m4a]/bestaudio/best",
+        "--concurrent-fragments",
+        "4",
         "-o",
         outTemplate,
         ...YTDLP_COMMON_ARGS,
         watchUrl
       ],
-      { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }
+      { timeout: 25000, maxBuffer: 10 * 1024 * 1024 }
     );
 
     const downloaded = fs
@@ -234,29 +327,82 @@ async function searchArchive(queryStr) {
   }
 }
 
+async function searchHitmo(queryStr) {
+  try {
+    const url = `https://rus.hitmotop.com/search?q=${encodeURIComponent(queryStr)}`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+          "Accept-Language": "ru-RU,ru;q=0.9"
+        }
+      },
+      5000
+    );
+    if (!res.ok) return [];
+    const html = await res.text();
+    const results = [];
+    const itemBlocks = html.split(/<li[^>]+class="[^"]*tracks__item[^"]*"/g).slice(1);
+
+    for (const block of itemBlocks.slice(0, 18)) {
+      const mp3Match = block.match(/href="(https?:\/\/[^"]+\.mp3[^"]*)"/i) || block.match(/data-url="(https?:\/\/[^"]+\.mp3[^"]*)"/i);
+      if (!mp3Match || !mp3Match[1]) continue;
+      const mp3Url = mp3Match[1];
+
+      const titleMatch = block.match(/class="[^"]*track__title[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const artistMatch = block.match(/class="[^"]*track__desc[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const timeMatch = block.match(/class="[^"]*track__fulltime[^"]*"[^>]*>(\d+):(\d+)<\/div>/i);
+      const imgMatch = block.match(/style="background-image:\s*url\('([^']+)'\)"/i);
+
+      const cleanText = (s) => String(s || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+      const title = cleanText(titleMatch?.[1]) || "Без названия";
+      const artist = cleanText(artistMatch?.[1]) || "Исполнитель";
+      const durSec = timeMatch ? parseInt(timeMatch[1], 10) * 60 + parseInt(timeMatch[2], 10) : 180;
+      const encodedUrl = Buffer.from(mp3Url).toString("base64url");
+
+      results.push({
+        id: `hm_${encodedUrl}`,
+        title,
+        artist,
+        duration: durSec,
+        artwork: imgMatch?.[1] || "",
+        streamUrl: `/api/stream?id=hm_${encodedUrl}`
+      });
+    }
+
+    return results;
+  } catch (e) {
+    return [];
+  }
+}
+
 app.get("/api/search", async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
-    if (!q) {
-      return res.json({ tracks: [] });
-    }
-
-    const words = q.split(/\s+/).filter(Boolean);
-    const altQuery = words.length > 1 ? words[0] : "";
-
-    const [ytList, audMain, arcMain, audAlt] = await Promise.all([
-      searchWithYtDlp(q, 15),
+    const [hmList, scList, ytList, audMain, arcMain] = await Promise.all([
+      searchHitmo(q),
+      searchSoundCloud(q, 12),
+      searchWithYtDlp(q, 12),
       searchAudius(q),
-      searchArchive(q),
-      altQuery ? searchAudius(altQuery) : Promise.resolve([])
+      searchArchive(q)
     ]);
 
     const seen = new Set();
     const merged = [];
-    for (const item of [...ytList, ...audMain, ...arcMain, ...audAlt]) {
+    for (const item of [...hmList, ...scList, ...ytList, ...audMain, ...arcMain]) {
       if (!item || !item.id || seen.has(item.id)) continue;
       seen.add(item.id);
       merged.push(item);
+    }
+
+    // Фоновый прогрев первого YouTube-трека из выдачи, если русских MP3 не нашлось
+    if (hmList.length === 0) {
+      const firstYt = merged.find((t) => t.id && t.id.startsWith("yt_"));
+      if (firstYt) {
+        const vid = decodeURIComponent(firstYt.id.slice(3));
+        ensureYouTubeCachedFile(vid).catch(() => {});
+      }
     }
 
     res.json({ tracks: merged.slice(0, 35) });
@@ -282,38 +428,36 @@ async function pipeUpstreamAudio(upstreamUrl, req, res) {
     headers.Range = req.headers.range;
   }
 
-  const audioResp = await fetchWithTimeout(upstreamUrl, { headers, redirect: "follow" }, 12000);
-  if (!audioResp.ok && audioResp.status !== 206) {
+  const upstream = await fetch(upstreamUrl, { headers, redirect: "follow" });
+  if (!upstream.ok && upstream.status !== 206) {
     return false;
   }
 
-  res.status(audioResp.status);
-  res.setHeader("Content-Type", audioResp.headers.get("content-type") || "audio/mp4");
+  res.status(upstream.status);
+  const contentType = upstream.headers.get("content-type") || "audio/mpeg";
+  res.setHeader("Content-Type", contentType);
+  if (upstream.headers.get("content-length")) {
+    res.setHeader("Content-Length", upstream.headers.get("content-length"));
+  }
+  if (upstream.headers.get("content-range")) {
+    res.setHeader("Content-Range", upstream.headers.get("content-range"));
+  }
   res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Cache-Control", "no-store");
-  if (audioResp.headers.get("content-length")) {
-    res.setHeader("Content-Length", audioResp.headers.get("content-length"));
-  }
-  if (audioResp.headers.get("content-range")) {
-    res.setHeader("Content-Range", audioResp.headers.get("content-range"));
-  }
 
-  if (!audioResp.body) {
+  if (!upstream.body) {
     res.end();
     return true;
   }
 
-  const reader = audioResp.body.getReader();
+  const reader = upstream.body.getReader();
   req.on("close", () => {
-    try { reader.cancel(); } catch (e) {}
+    reader.cancel().catch(() => {});
   });
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (value && value.byteLength) {
-      res.write(Buffer.from(value));
-    }
+    if (value) res.write(Buffer.from(value));
   }
   res.end();
   return true;
@@ -324,6 +468,62 @@ app.get("/api/stream", async (req, res) => {
     const rawId = String(req.query.id || "").trim();
     if (!rawId) {
       return res.status(400).send("Missing id");
+    }
+
+    if (rawId.startsWith("hm_")) {
+      const mp3Url = Buffer.from(rawId.slice(3), "base64url").toString("utf8");
+      if (!mp3Url.startsWith("http")) {
+        return res.status(400).send("Invalid mp3 url");
+      }
+      const ok = await pipeUpstreamAudio(mp3Url, req, res);
+      if (ok) return;
+      return res.status(502).send("MP3 stream unavailable");
+    }
+
+    if (rawId.startsWith("sc_")) {
+      const scId = rawId.slice(3);
+      let clientId = await getSoundCloudClientId(false);
+      if (clientId) {
+        const baseHeaders = {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        };
+        let metaRes = await fetchWithTimeout(
+          `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scId)}?client_id=${encodeURIComponent(clientId)}`,
+          { headers: baseHeaders },
+          4500
+        );
+        if (metaRes.status === 401 || metaRes.status === 403) {
+          clientId = await getSoundCloudClientId(true);
+          metaRes = await fetchWithTimeout(
+            `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scId)}?client_id=${encodeURIComponent(clientId)}`,
+            { headers: baseHeaders },
+            4500
+          );
+        }
+        if (metaRes.ok) {
+          const trackData = await metaRes.json();
+          const trackAuth = trackData?.track_authorization || "";
+          const transcodings = trackData?.media?.transcodings || [];
+          const prog = transcodings.find((tr) => tr?.url && tr?.format?.protocol === "progressive");
+          if (prog) {
+            const sep = prog.url.includes("?") ? "&" : "?";
+            const authParam = trackAuth ? `&track_authorization=${encodeURIComponent(trackAuth)}` : "";
+            const streamMetaRes = await fetchWithTimeout(
+              `${prog.url}${sep}client_id=${encodeURIComponent(clientId)}${authParam}`,
+              { headers: baseHeaders },
+              4500
+            );
+            if (streamMetaRes.ok) {
+              const streamMeta = await streamMetaRes.json();
+              if (streamMeta?.url) {
+                const ok = await pipeUpstreamAudio(streamMeta.url, req, res);
+                if (ok) return;
+              }
+            }
+          }
+        }
+      }
+      return res.status(502).send("SoundCloud stream unavailable");
     }
 
     if (rawId.startsWith("yt_")) {
