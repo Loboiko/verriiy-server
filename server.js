@@ -17,7 +17,7 @@ const AUDIUS_HOSTS = [
 let cachedScClientId = null;
 let cachedScClientIdTs = 0;
 
-async function fetchWithTimeout(url, options = {}, ms = 6000) {
+async function fetchWithTimeout(url, options = {}, ms = 5000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
@@ -25,6 +25,30 @@ async function fetchWithTimeout(url, options = {}, ms = 6000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function normalizeTrackMeta(rawTitle, rawArtist, queryHint = "") {
+  let title = String(rawTitle || "Без названия").trim();
+  let artist = String(rawArtist || "Исполнитель").trim();
+  const qLower = queryHint.trim().toLowerCase();
+
+  const dashMatch = title.match(/^(.{2,45}?)\s+[-–—]\s+(.{2,})$/);
+  if (dashMatch) {
+    const left = dashMatch[1].trim();
+    const right = dashMatch[2].trim();
+    if (!qLower || left.toLowerCase().includes(qLower) || !artist.toLowerCase().includes(qLower)) {
+      artist = left;
+      title = right;
+    }
+  } else if (qLower && title.toLowerCase().startsWith(qLower + " ") && !artist.toLowerCase().includes(qLower)) {
+    const rest = title.slice(queryHint.trim().length).replace(/^[-–—:\s]+/, "").trim();
+    if (rest.length >= 2) {
+      artist = queryHint.trim()[0].toUpperCase() + queryHint.trim().slice(1);
+      title = rest;
+    }
+  }
+
+  return { title, artist };
 }
 
 async function getSoundCloudClientId(forceRefresh = false) {
@@ -39,14 +63,14 @@ async function getSoundCloudClientId(forceRefresh = false) {
           "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         }
       },
-      5000
+      4500
     );
     if (!homeRes.ok) return cachedScClientId;
     const html = await homeRes.text();
     const scriptUrls = html.match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g) || [];
     for (const sUrl of scriptUrls.slice(-10).reverse()) {
       try {
-        const jsRes = await fetchWithTimeout(sUrl, {}, 4000);
+        const jsRes = await fetchWithTimeout(sUrl, {}, 3500);
         if (!jsRes.ok) continue;
         const jsText = await jsRes.text();
         const match = jsText.match(/(?:client_id|clientId)\s*[:=]\s*["']([a-zA-Z0-9]{20,40})["']/);
@@ -61,7 +85,7 @@ async function getSoundCloudClientId(forceRefresh = false) {
   return cachedScClientId;
 }
 
-async function searchSoundCloud(queryStr, limit = 25) {
+async function searchSoundCloud(queryStr, limit = 30) {
   let clientId = await getSoundCloudClientId(false);
   if (!clientId) return [];
 
@@ -75,7 +99,7 @@ async function searchSoundCloud(queryStr, limit = 25) {
           Accept: "application/json"
         }
       },
-      4500
+      3500
     );
   };
 
@@ -100,15 +124,18 @@ async function searchSoundCloud(queryStr, limit = 25) {
       .sort((a, b) => {
         const aProg = (a?.media?.transcodings || []).some((tr) => tr?.format?.protocol === "progressive") ? 1 : 0;
         const bProg = (b?.media?.transcodings || []).some((tr) => tr?.format?.protocol === "progressive") ? 1 : 0;
-        return bProg - aProg;
+        if (bProg !== aProg) return bProg - aProg;
+        return Number(b.playback_count || 0) - Number(a.playback_count || 0);
       })
       .map((t) => {
         const durSec = Math.round(Number(t.duration || 0) / 1000);
         const art = (t.artwork_url || t.user?.avatar_url || "").replace("-large", "-t500x500");
+        const rawArtist = t.publisher_metadata?.artist || t.user?.username || "Исполнитель";
+        const clean = normalizeTrackMeta(t.title, rawArtist, queryStr);
         return {
           id: "sc_" + t.id,
-          title: t.title,
-          artist: t.publisher_metadata?.artist || t.user?.username || "Исполнитель",
+          title: clean.title,
+          artist: clean.artist,
           duration: durSec,
           artwork: art,
           streamUrl: `/api/stream?id=sc_${encodeURIComponent(t.id)}`
@@ -125,70 +152,28 @@ async function searchAudius(queryStr) {
       const res = await fetchWithTimeout(
         `${host}/v1/tracks/search?query=${encodeURIComponent(queryStr)}&limit=15&app_name=verriiy`,
         {},
-        4500
+        2500
       );
       if (!res.ok) continue;
       const json = await res.json();
       const list = Array.isArray(json.data) ? json.data : [];
       const tracks = list
         .filter((it) => it && it.id && it.is_streamable !== false && Number(it.duration || 0) >= 30)
-        .map((it) => ({
-          id: "aud_" + it.id,
-          title: it.title || "Без названия",
-          artist: it.user?.name || "Исполнитель",
-          duration: Math.round(Number(it.duration)),
-          artwork: it.artwork ? (it.artwork["480x480"] || it.artwork["150x150"] || "") : "",
-          streamUrl: `/api/stream?id=aud_${encodeURIComponent(it.id)}`
-        }));
+        .map((it) => {
+          const clean = normalizeTrackMeta(it.title, it.user?.name, queryStr);
+          return {
+            id: "aud_" + it.id,
+            title: clean.title,
+            artist: clean.artist,
+            duration: Math.round(Number(it.duration)),
+            artwork: it.artwork ? (it.artwork["480x480"] || it.artwork["150x150"] || "") : "",
+            streamUrl: `/api/stream?id=aud_${encodeURIComponent(it.id)}`
+          };
+        });
       if (tracks.length > 0) return tracks;
     } catch (e) {}
   }
   return [];
-}
-
-async function searchArchive(queryStr) {
-  try {
-    const q = encodeURIComponent(`(${queryStr}) AND mediatype:audio AND format:(MP3 OR OGG OR M4A)`);
-    const url = `https://archive.org/advancedsearch.php?q=${q}&fl[]=identifier,title,creator&rows=8&page=1&output=json`;
-    const res = await fetchWithTimeout(url, {}, 4500);
-    if (!res.ok) return [];
-    const json = await res.json();
-    const docs = json?.response?.docs || [];
-    const results = [];
-
-    for (const doc of docs.slice(0, 4)) {
-      if (!doc.identifier) continue;
-      try {
-        const metaRes = await fetchWithTimeout(
-          `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          {},
-          3500
-        );
-        if (!metaRes.ok) continue;
-        const meta = await metaRes.json();
-        const files = Array.isArray(meta.files) ? meta.files : [];
-        const audioFile = files.find((f) =>
-          f && f.name && /\.(mp3|m4a|ogg)$/i.test(f.name) && Number(f.length || 0) > 200000
-        );
-        if (!audioFile) continue;
-
-        const durSec = Math.round(parseFloat(audioFile.length || 180)) || 180;
-        const compositeId = encodeURIComponent(`${doc.identifier}::${audioFile.name}`);
-        results.push({
-          id: "arc_" + compositeId,
-          title: audioFile.title || doc.title || audioFile.name.replace(/\.[^/.]+$/, ""),
-          artist: Array.isArray(doc.creator) ? doc.creator[0] : (doc.creator || "Исполнитель"),
-          duration: durSec,
-          artwork: `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`,
-          streamUrl: `/api/stream?id=arc_${compositeId}`
-        });
-      } catch (e) {}
-    }
-
-    return results;
-  } catch (e) {
-    return [];
-  }
 }
 
 app.get("/api/search", async (req, res) => {
@@ -196,17 +181,23 @@ app.get("/api/search", async (req, res) => {
     const q = String(req.query.q || "").trim();
     if (!q) return res.json({ tracks: [] });
 
-    const [scList, audMain, arcMain] = await Promise.all([
-      searchSoundCloud(q, 25),
-      searchAudius(q),
-      searchArchive(q)
-    ]);
+    let rawItems = await searchSoundCloud(q, 30);
+    if (rawItems.length < 5) {
+      const audMain = await searchAudius(q);
+      rawItems = [...rawItems, ...audMain];
+    }
 
-    const seen = new Set();
+    const seenIds = new Set();
+    const seenTitleKeys = new Set();
     const merged = [];
-    for (const item of [...scList, ...audMain, ...arcMain]) {
-      if (!item || !item.id || seen.has(item.id)) continue;
-      seen.add(item.id);
+
+    for (const item of rawItems) {
+      if (!item || !item.id || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      const normTitle = item.title.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, "").replace(/[^a-zа-яё0-9]/gi, "").trim();
+      const dedupeKey = `${normTitle}_${Math.round((item.duration || 0) / 10)}`;
+      if (normTitle.length >= 3 && seenTitleKeys.has(dedupeKey)) continue;
+      if (normTitle.length >= 3) seenTitleKeys.add(dedupeKey);
       merged.push(item);
     }
 
@@ -220,7 +211,7 @@ app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
     service: "verriiy-audio-server",
-    engine: "SoundCloud Progressive+HLS + Audius + Archive"
+    engine: "Fast SoundCloud Progressive+HLS + Audius"
   });
 });
 
@@ -313,14 +304,14 @@ app.get("/api/stream", async (req, res) => {
         let metaRes = await fetchWithTimeout(
           `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scId)}?client_id=${encodeURIComponent(clientId)}`,
           { headers: baseHeaders },
-          4500
+          3500
         );
         if (metaRes.status === 401 || metaRes.status === 403) {
           clientId = await getSoundCloudClientId(true);
           metaRes = await fetchWithTimeout(
             `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scId)}?client_id=${encodeURIComponent(clientId)}`,
             { headers: baseHeaders },
-            4500
+            3500
           );
         }
         if (metaRes.ok) {
@@ -340,7 +331,7 @@ app.get("/api/stream", async (req, res) => {
               const streamMetaRes = await fetchWithTimeout(
                 `${chosen.url}${sep}client_id=${encodeURIComponent(clientId)}${authParam}`,
                 { headers: baseHeaders },
-                4500
+                3500
               );
               if (!streamMetaRes.ok) continue;
               const streamMeta = await streamMetaRes.json();
@@ -374,20 +365,6 @@ app.get("/api/stream", async (req, res) => {
         } catch (e) {}
       }
       return res.status(502).send("Upstream stream unavailable");
-    }
-
-    if (rawId.startsWith("arc_")) {
-      const decoded = decodeURIComponent(rawId.slice(4));
-      const [identifier, fileName] = decoded.split("::");
-      if (!identifier || !fileName) {
-        return res.status(400).send("Invalid archive id");
-      }
-      const upstreamUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(fileName)}`;
-      const ok = await pipeUpstreamAudio(upstreamUrl, req, res);
-      if (!ok) {
-        return res.status(502).send("Upstream stream unavailable");
-      }
-      return;
     }
 
     return res.status(400).send("Unsupported track id");
