@@ -104,20 +104,25 @@ app.get("/api/search", async (req, res) => {
       return res.json({ tracks: [] });
     }
 
-    const [audTracks, arcTracks] = await Promise.all([
+    // Разбиваем длинные запросы на дополнительные варианты для более широкого поиска
+    const words = q.split(/\s+/).filter(Boolean);
+    const altQuery = words.length > 1 ? words[0] : "";
+
+    const [audMain, arcMain, audAlt] = await Promise.all([
       searchAudius(q),
-      searchArchive(q)
+      searchArchive(q),
+      altQuery ? searchAudius(altQuery) : Promise.resolve([])
     ]);
 
     const seen = new Set();
     const merged = [];
-    for (const item of [...audTracks, ...arcTracks]) {
+    for (const item of [...audMain, ...arcMain, ...audAlt]) {
       if (!item || !item.id || seen.has(item.id)) continue;
       seen.add(item.id);
       merged.push(item);
     }
 
-    res.json({ tracks: merged.slice(0, 25) });
+    res.json({ tracks: merged.slice(0, 35) });
   } catch (err) {
     res.status(500).json({ tracks: [], error: err.message });
   }
