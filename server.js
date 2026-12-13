@@ -1,173 +1,194 @@
 import express from "express";
 import cors from "cors";
-import { spawn } from "child_process";
-import fs from "fs";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 
-// Определяем путь к yt-dlp: сначала явно заданный YTDLP_BIN, затем локальный ./yt-dlp, иначе системный yt-dlp
-function getYtDlpBin() {
-  if (process.env.YTDLP_BIN) {
-    return process.env.YTDLP_BIN;
-  }
-  if (fs.existsSync("./yt-dlp")) {
-    return "./yt-dlp";
-  }
-  return "yt-dlp";
-}
+const AUDIUS_HOSTS = [
+  "https://discoveryprovider.audius.co",
+  "https://discoveryprovider2.audius.co",
+  "https://discoveryprovider3.audius.co"
+];
 
-// Вспомогательная функция запуска yt-dlp с таймаутом и обработкой ошибок процесса
-function runYtDlp(args, timeoutMs = 18000) {
-  return new Promise((resolve, reject) => {
-    const bin = getYtDlpBin();
-    const proc = spawn(bin, args);
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-
-    const finish = (err, data) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) {
-        reject(err);
-      } else {
-        resolve(data);
-      }
-    };
-
-    const timer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch (e) {}
-      finish(new Error("yt-dlp timeout"));
-    }, timeoutMs);
-
-    proc.on("error", (err) => {
-      finish(new Error(`Failed to start ${bin}: ${err.message}`));
-    });
-
-    proc.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    proc.on("close", (code) => {
-      if (code === 0) {
-        finish(null, stdout);
-      } else {
-        finish(new Error(stderr.trim() || `yt-dlp exited with code ${code}`));
-      }
-    });
-  });
-}
-
-// Поиск полных треков: GET /api/search?q=...&mode=...
-app.get("/api/search", async (req, res) => {
+// Вспомогательная функция запроса с таймаутом
+async function fetchWithTimeout(url, options = {}, ms = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
   try {
-    const q = String(req.query.q || "").trim();
-    const mode = String(req.query.mode || "all").trim();
-    if (!q) {
-      return res.json({ tracks: [] });
-    }
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-    const searchQuery = mode === "lyrics" ? `${q} lyrics song` : q;
-    const raw = await runYtDlp(
-      [
-        `ytsearch20:${searchQuery}`,
-        "--dump-json",
-        "--no-warnings",
-        "--skip-download",
-        "--flat-playlist"
-      ],
-      18000
-    );
+// Поиск треков через Audius + Internet Archive (без бинарных утилит)
+async function searchAudius(queryStr) {
+  for (const host of AUDIUS_HOSTS) {
+    try {
+      const res = await fetchWithTimeout(
+        `${host}/v1/tracks/search?query=${encodeURIComponent(queryStr)}&limit=20&app_name=verriiy`,
+        {},
+        5000
+      );
+      if (!res.ok) continue;
+      const json = await res.json();
+      const list = Array.isArray(json.data) ? json.data : [];
+      const tracks = list
+        .filter((it) => it && it.id && it.is_streamable !== false && Number(it.duration || 0) >= 30)
+        .map((it) => ({
+          id: "aud_" + it.id,
+          title: it.title || "Без названия",
+          artist: it.user?.name || "Исполнитель",
+          duration: Math.round(Number(it.duration)),
+          artwork: it.artwork ? (it.artwork["480x480"] || it.artwork["150x150"] || "") : "",
+          streamUrl: `/api/stream?id=aud_${encodeURIComponent(it.id)}`
+        }));
+      if (tracks.length > 0) return tracks;
+    } catch (e) {}
+  }
+  return [];
+}
 
-    const tracks = [];
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+async function searchArchive(queryStr) {
+  try {
+    const q = encodeURIComponent(`(${queryStr}) AND mediatype:audio AND format:(MP3 OR OGG OR M4A)`);
+    const url = `https://archive.org/advancedsearch.php?q=${q}&fl[]=identifier,title,creator&rows=12&page=1&output=json`;
+    const res = await fetchWithTimeout(url, {}, 5000);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const docs = json?.response?.docs || [];
+    const results = [];
+
+    for (const doc of docs.slice(0, 6)) {
+      if (!doc.identifier) continue;
       try {
-        const info = JSON.parse(trimmed);
-        const dur = Number(info.duration || 0);
-        if (!info.id || !info.title || (dur > 0 && dur < 30)) continue;
+        const metaRes = await fetchWithTimeout(
+          `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
+          {},
+          4000
+        );
+        if (!metaRes.ok) continue;
+        const meta = await metaRes.json();
+        const files = Array.isArray(meta.files) ? meta.files : [];
+        const audioFile = files.find((f) =>
+          f && f.name && /\.(mp3|m4a|ogg)$/i.test(f.name) && Number(f.length || 0) > 200000
+        );
+        if (!audioFile) continue;
 
-        const cleanTitle = String(info.title)
-          .replace(/\s*\((official\s*(video|audio)|lyric\s*video)\)\s*/gi, "")
-          .trim();
-        const artist = String(info.uploader || info.channel || "Исполнитель")
-          .replace(/\s*-\s*Topic$/i, "")
-          .trim();
-        const thumb = Array.isArray(info.thumbnails) && info.thumbnails.length
-          ? info.thumbnails[info.thumbnails.length - 1].url
-          : (info.thumbnail || "");
-
-        tracks.push({
-          id: "yt_" + info.id,
-          title: cleanTitle || info.title,
-          artist,
-          duration: Math.round(dur || 180),
-          artwork: thumb,
-          streamUrl: `/api/stream?id=yt_${encodeURIComponent(info.id)}`
+        const durSec = Math.round(parseFloat(audioFile.length || 180)) || 180;
+        const compositeId = encodeURIComponent(`${doc.identifier}::${audioFile.name}`);
+        results.push({
+          id: "arc_" + compositeId,
+          title: audioFile.title || doc.title || audioFile.name.replace(/\.[^/.]+$/, ""),
+          artist: Array.isArray(doc.creator) ? doc.creator[0] : (doc.creator || "Исполнитель"),
+          duration: durSec,
+          artwork: `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`,
+          streamUrl: `/api/stream?id=arc_${compositeId}`
         });
       } catch (e) {}
     }
 
-    res.json({ tracks: tracks.slice(0, 25) });
+    return results;
+  } catch (e) {
+    return [];
+  }
+}
+
+// Поиск треков: GET /api/search?q=...&mode=...
+app.get("/api/search", async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim();
+    if (!q) {
+      return res.json({ tracks: [] });
+    }
+
+    const [audTracks, arcTracks] = await Promise.all([
+      searchAudius(q),
+      searchArchive(q)
+    ]);
+
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...audTracks, ...arcTracks]) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      merged.push(item);
+    }
+
+    res.json({ tracks: merged.slice(0, 25) });
   } catch (err) {
     res.status(500).json({ tracks: [], error: err.message });
   }
 });
 
 // Стриминг аудиопотока: GET /api/stream?id=...
-app.get("/api/stream", (req, res) => {
+app.get("/api/stream", async (req, res) => {
   try {
     const rawId = String(req.query.id || "").trim();
     if (!rawId) {
       return res.status(400).send("Missing id");
     }
 
-    const videoId = rawId.startsWith("yt_") ? rawId.slice(3) : rawId;
-    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-
-    res.setHeader("Content-Type", "audio/mpeg");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Accept-Ranges", "bytes");
-
-    const ytProc = spawn(getYtDlpBin(), [
-      watchUrl,
-      "-f", "bestaudio[ext=m4a]/bestaudio/best",
-      "-o", "-",
-      "--no-warnings",
-      "--quiet"
-    ]);
-
-    ytProc.stdout.pipe(res);
-
-    ytProc.stderr.on("data", () => {});
-
-    ytProc.on("error", () => {
-      if (!res.headersSent) {
-        res.status(502).send("Stream error");
-      } else {
-        res.end();
+    let upstreamUrl = "";
+    if (rawId.startsWith("aud_")) {
+      const audId = rawId.slice(4);
+      upstreamUrl = `${AUDIUS_HOSTS[0]}/v1/tracks/${encodeURIComponent(audId)}/stream?app_name=verriiy`;
+    } else if (rawId.startsWith("arc_")) {
+      const decoded = decodeURIComponent(rawId.slice(4));
+      const [identifier, fileName] = decoded.split("::");
+      if (!identifier || !fileName) {
+        return res.status(400).send("Invalid archive id");
       }
+      upstreamUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(fileName)}`;
+    } else {
+      return res.status(400).send("Unsupported track id");
+    }
+
+    const headers = {};
+    if (req.headers.range) {
+      headers.Range = req.headers.range;
+    }
+
+    const audioResp = await fetchWithTimeout(upstreamUrl, { headers, redirect: "follow" }, 10000);
+    if (!audioResp.ok && audioResp.status !== 206) {
+      return res.status(502).send("Upstream stream unavailable");
+    }
+
+    res.status(audioResp.status);
+    res.setHeader("Content-Type", audioResp.headers.get("content-type") || "audio/mpeg");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "no-store");
+    if (audioResp.headers.get("content-length")) {
+      res.setHeader("Content-Length", audioResp.headers.get("content-length"));
+    }
+    if (audioResp.headers.get("content-range")) {
+      res.setHeader("Content-Range", audioResp.headers.get("content-range"));
+    }
+
+    if (!audioResp.body) {
+      return res.end();
+    }
+
+    const reader = audioResp.body.getReader();
+    req.on("close", () => {
+      try { reader.cancel(); } catch (e) {}
     });
 
-    req.on("close", () => {
-      try {
-        ytProc.kill("SIGKILL");
-      } catch (e) {}
-    });
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        res.write(Buffer.from(value));
+      }
+    }
+    res.end();
   } catch (err) {
     if (!res.headersSent) {
-      res.status(500).send("Stream initialization error");
+      res.status(500).send("Stream error");
+    } else {
+      res.end();
     }
   }
 });
