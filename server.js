@@ -17,6 +17,17 @@ const AUDIUS_HOSTS = [
   "https://discoveryprovider3.audius.co"
 ];
 
+const YTDLP_COMMON_ARGS = [
+  "--no-warnings",
+  "--no-playlist",
+  "--geo-bypass",
+  "--extractor-args",
+  "youtube:player_client=android,web"
+];
+
+// Кэш прямых ссылок на 15 минут, чтобы повторный запуск и перемотка срабатывали мгновенно
+const directUrlCache = new Map();
+
 function getYtDlpBin() {
   if (fs.existsSync("./yt-dlp")) return "./yt-dlp";
   return "yt-dlp";
@@ -32,7 +43,7 @@ async function checkYtDlpAvailable() {
   }
 }
 
-async function fetchWithTimeout(url, options = {}, ms = 6000) {
+async function fetchWithTimeout(url, options = {}, ms = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
@@ -40,6 +51,40 @@ async function fetchWithTimeout(url, options = {}, ms = 6000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function resolveYouTubeAudioUrl(videoId) {
+  const cached = directUrlCache.get(videoId);
+  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+    return cached.url;
+  }
+
+  const bin = getYtDlpBin();
+  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+
+  try {
+    const { stdout } = await execFileAsync(
+      bin,
+      [
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        "-g",
+        ...YTDLP_COMMON_ARGS,
+        watchUrl
+      ],
+      { timeout: 12000 }
+    );
+    const directUrl = String(stdout || "")
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.startsWith("http"));
+
+    if (directUrl) {
+      directUrlCache.set(videoId, { url: directUrl, ts: Date.now() });
+      return directUrl;
+    }
+  } catch (e) {}
+  return null;
 }
 
 async function searchWithYtDlp(queryStr, limit = 15) {
@@ -51,8 +96,8 @@ async function searchWithYtDlp(queryStr, limit = 15) {
         `ytsearch${limit}:${queryStr}`,
         "--dump-single-json",
         "--flat-playlist",
-        "--no-warnings",
-        "--skip-download"
+        "--skip-download",
+        ...YTDLP_COMMON_ARGS
       ],
       { timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
     );
@@ -190,6 +235,51 @@ app.get("/api/health", async (req, res) => {
   });
 });
 
+async function pipeUpstreamAudio(upstreamUrl, req, res) {
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+  };
+  if (req.headers.range) {
+    headers.Range = req.headers.range;
+  }
+
+  const audioResp = await fetchWithTimeout(upstreamUrl, { headers, redirect: "follow" }, 12000);
+  if (!audioResp.ok && audioResp.status !== 206) {
+    return false;
+  }
+
+  res.status(audioResp.status);
+  res.setHeader("Content-Type", audioResp.headers.get("content-type") || "audio/mp4");
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", "no-store");
+  if (audioResp.headers.get("content-length")) {
+    res.setHeader("Content-Length", audioResp.headers.get("content-length"));
+  }
+  if (audioResp.headers.get("content-range")) {
+    res.setHeader("Content-Range", audioResp.headers.get("content-range"));
+  }
+
+  if (!audioResp.body) {
+    res.end();
+    return true;
+  }
+
+  const reader = audioResp.body.getReader();
+  req.on("close", () => {
+    try { reader.cancel(); } catch (e) {}
+  });
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength) {
+      res.write(Buffer.from(value));
+    }
+  }
+  res.end();
+  return true;
+}
+
 app.get("/api/stream", async (req, res) => {
   try {
     const rawId = String(req.query.id || "").trim();
@@ -199,91 +289,102 @@ app.get("/api/stream", async (req, res) => {
 
     if (rawId.startsWith("yt_")) {
       const videoId = decodeURIComponent(rawId.slice(3));
+
+      // 1. Быстрый способ: получаем прямую ссылку и проксируем с поддержкой Range (перемотки)
+      const directUrl = await resolveYouTubeAudioUrl(videoId);
+      if (directUrl) {
+        const ok = await pipeUpstreamAudio(directUrl, req, res);
+        if (ok) return;
+        directUrlCache.delete(videoId);
+      }
+
+      // 2. Резервный способ: стримим через yt-dlp + ffmpeg в MP3
       const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
       const bin = getYtDlpBin();
 
       res.setHeader("Content-Type", "audio/mpeg");
       res.setHeader("Cache-Control", "no-store");
-      const proc = spawn(bin, ["-f", "bestaudio/best", "-o", "-", "--no-playlist", "--quiet", watchUrl]);
 
-      proc.stdout.pipe(res);
-      proc.stderr.on("data", () => {});
-      proc.on("error", () => {
-        if (!res.headersSent) res.status(502).send("Stream error");
-        else {
-          try { res.end(); } catch (e) {}
-        }
+      const ytdlpProc = spawn(bin, [
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio/best",
+        "-o",
+        "-",
+        "--quiet",
+        ...YTDLP_COMMON_ARGS,
+        watchUrl
+      ]);
+
+      const ffmpegProc = spawn("ffmpeg", [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-acodec",
+        "libmp3lame",
+        "-ab",
+        "192k",
+        "-f",
+        "mp3",
+        "pipe:1"
+      ]);
+
+      ytdlpProc.stdout.pipe(ffmpegProc.stdin);
+      ffmpegProc.stdout.pipe(res);
+
+      ytdlpProc.stderr.on("data", () => {});
+      ffmpegProc.stderr.on("data", () => {});
+
+      const cleanup = () => {
+        try { ytdlpProc.kill("SIGKILL"); } catch (e) {}
+        try { ffmpegProc.kill("SIGKILL"); } catch (e) {}
+      };
+
+      ytdlpProc.on("error", () => {
+        cleanup();
+        if (!res.headersSent) res.status(502).send("yt-dlp error");
+        else { try { res.end(); } catch (e) {} }
       });
-      req.on("close", () => {
-        try { proc.kill("SIGKILL"); } catch (e) {}
+
+      ffmpegProc.on("error", () => {
+        cleanup();
+        if (!res.headersSent) res.status(502).send("ffmpeg error");
+        else { try { res.end(); } catch (e) {} }
       });
+
+      req.on("close", cleanup);
       return;
     }
 
-    const headers = {};
-    if (req.headers.range) {
-      headers.Range = req.headers.range;
-    }
-
-    let audioResp = null;
     if (rawId.startsWith("aud_")) {
       const audId = rawId.slice(4);
       for (const host of AUDIUS_HOSTS) {
         try {
           const candidateUrl = `${host}/v1/tracks/${encodeURIComponent(audId)}/stream?app_name=verriiy`;
-          const r = await fetchWithTimeout(candidateUrl, { headers, redirect: "follow" }, 10000);
-          if (r.ok || r.status === 206) {
-            audioResp = r;
-            break;
-          }
+          const ok = await pipeUpstreamAudio(candidateUrl, req, res);
+          if (ok) return;
         } catch (e) {}
       }
-      if (!audioResp) {
-        return res.status(502).send("Upstream stream unavailable");
-      }
-    } else if (rawId.startsWith("arc_")) {
+      return res.status(502).send("Upstream stream unavailable");
+    }
+
+    if (rawId.startsWith("arc_")) {
       const decoded = decodeURIComponent(rawId.slice(4));
       const [identifier, fileName] = decoded.split("::");
       if (!identifier || !fileName) {
         return res.status(400).send("Invalid archive id");
       }
       const upstreamUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(fileName)}`;
-      audioResp = await fetchWithTimeout(upstreamUrl, { headers, redirect: "follow" }, 10000);
-      if (!audioResp.ok && audioResp.status !== 206) {
+      const ok = await pipeUpstreamAudio(upstreamUrl, req, res);
+      if (!ok) {
         return res.status(502).send("Upstream stream unavailable");
       }
-    } else {
-      return res.status(400).send("Unsupported track id");
+      return;
     }
 
-    res.status(audioResp.status);
-    res.setHeader("Content-Type", audioResp.headers.get("content-type") || "audio/mpeg");
-    res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", "no-store");
-    if (audioResp.headers.get("content-length")) {
-      res.setHeader("Content-Length", audioResp.headers.get("content-length"));
-    }
-    if (audioResp.headers.get("content-range")) {
-      res.setHeader("Content-Range", audioResp.headers.get("content-range"));
-    }
-
-    if (!audioResp.body) {
-      return res.end();
-    }
-
-    const reader = audioResp.body.getReader();
-    req.on("close", () => {
-      try { reader.cancel(); } catch (e) {}
-    });
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength) {
-        res.write(Buffer.from(value));
-      }
-    }
-    res.end();
+    return res.status(400).send("Unsupported track id");
   } catch (err) {
     if (!res.headersSent) {
       res.status(500).send("Stream error");
