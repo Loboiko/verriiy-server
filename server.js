@@ -7,10 +7,16 @@ const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 
+// Определяем путь к yt-dlp (локальный в папке проекта или системный)
+function getYtDlpBin() {
+  return process.env.YTDLP_BIN || "./yt-dlp";
+}
+
 // Вспомогательная функция запуска yt-dlp с таймаутом
 function runYtDlp(args, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
-    const proc = spawn("yt-dlp", args);
+    const bin = getYtDlpBin();
+    const proc = spawn(bin, args);
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
@@ -106,7 +112,7 @@ app.get("/api/stream", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Accept-Ranges", "bytes");
 
-  const ytProc = spawn("yt-dlp", [
+  const ytProc = spawn(getYtDlpBin(), [
     watchUrl,
     "-f", "bestaudio[ext=m4a]/bestaudio/best",
     "-o", "-",
